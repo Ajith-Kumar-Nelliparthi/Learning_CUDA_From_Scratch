@@ -219,5 +219,31 @@ __global__ void __launch_bounds__(WARP_SIZE * kMmaTileSeqLenQ * kMmaTileSeqLenK)
             }
         }
         __syncthreads();
+
+        // V g2s
+        if constexpr(kStage > 1) {
+        #pragma unroll
+            for (int stage = 0; stage < (kStage - 1); stage++) {
+                int load_gmem_V_Bc = ((tile_K_seqlen * Bc) + (stage * kMmaAtomK) + load_smem_V_Bc);
+                int load_gmem_V_d = load_smem_V_d;
+                int load_gmem_V_addr = V_gmem_offset + load_gmem_V_Bc * kHeadDim + load_gmem_V_d;
+                uint32_t load_smem_V_ptr = (smem_V_base_ptr + (stage * V_tile_size +
+                                            load_smem_V_Bc * (kHeadDim + kPadV) + load_smem_V_d) * sizeof(half));
+                if constexpr(kIsVCanLoadIn128b) {
+                #pragma unroll
+                    for (int i = 0; i < (kMmaAtomK / (kNumThreads / kMmaAtomK)); i += 8) {
+                        CP_ASYNC_CG(load_smem_V_ptr + i * 2, &V[load_gmem_V_addr + i], 16);
+                    }
+                } else {
+                #pragma unroll
+                    for (int i = 0; i < (kMmaAtomK / (kNumThreads / kMmaAtomK)); i += 4) {
+                        CP_ASYNC_CA(load_smem_V_ptr + i * 2, &V[load_gmem_V_addr + i], 8);
+                    }
+                }
+                CP_ASYNC_COMMIT_GROUP();
+            }
+        }
+
+        // online softmax
     }
 }
