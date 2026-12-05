@@ -196,7 +196,7 @@ __global__ void __launch_bounds__(WARP_SIZE * kMmaTileSeqLenQ * kMmaTileSeqLenK)
                 int lane_smem_K_Bc = warp_smem_K_Bc + lane_id % 8;
                 int lane_smem_K_d = ((lane_id / 8) % 2) * 8;
                 uint32_t lane_smem_K_ptr = (smem_K_base_ptr + (smem_sel * K_tile_size +
-                                            lane_smem_K_Bc * (kMmaAtomK + kPadK) + lane_smem_K_d) * sizof(half));
+                                            lane_smem_K_Bc * (kMmaAtomK + kPadK) + lane_smem_K_d) * sizeof(half));
                 LDMATRIX_X2(R_S[j][0], R_K[j][1], lane_smem_K_ptr);
             }
             if constexpr(kStage < 2) {
@@ -245,5 +245,145 @@ __global__ void __launch_bounds__(WARP_SIZE * kMmaTileSeqLenQ * kMmaTileSeqLenK)
         }
 
         // online softmax
+        float lane_row_max_new[kWarpTileSeqLenQ][2];
+        float lane_row_sum_new[kWarpTileSeqLenQ][2];
+        fill_2D_regs<float, kWarpTileSeqLenQ, 2>(lane_row_max_new, -INFINITY);
+        fill_2D_regs<float, kWarpTileSeqLenQ, 2>(lane_row_sum_new, 0.0f);
+
+        static_assert(kWarpTileSeqLenQ == 1);
+        {
+        #pragma unroll
+            for (int j = 0; j < kWarpTileSeqLenK; j++) {
+                half *t_hptr_S_0_1 = reinterpret_cast<half *>(&(R_S[0][j][0]));
+                float top_max_0 = 
+                    __half2float(__hmax(t_hptr_S_0_1[0], t_hptr_S_0_1[1])) * scale;
+                float top_max_1 = 
+                    __half2float(__hmax(t_hptr_S_0_1[2], t_hptr_S_0_1[3])) * scale;
+                lane_row_max_new[0][0] = max(lane_row_max_new[0][0], top_max_0);
+                lane_row_max_new[0][1] = max(lane_row_max_new[0][1], top_max_1);
+            }
+            lane_row_max_new[0][0] = warp_reduce_max<float, 4>(lane_row_max_new[0][0]);
+            lane_row_max_new[0][1] = warp_reduce_max<float, 4>(lane_row_max_new[0][1]);
+        }
+        static_assert(kWarpTileSeqLenQ == 1);
+        {
+
+            float block_row_max_new_0 = lane_row_max_new[0][0];
+            float block_row_max_new_1 = lane_row_max_new[0][1];
+
+            float block_row_max_old_0 = lane_block_row_max_old[0][0];
+            float block_row_max_old_1 = lane_block_row_max_old[0][1];
+
+            block_row_max_new_0 = max(block_row_max_old_0, block_row_max_new_0);
+            block_row_max_new_1 = max(block_row_max_old_1, block_row_max_new_1);
+
+    #pragma unroll
+            for (int j = 0; j < kWarpTileSeqLenK; j++) {
+                half *t_hptr_S_0_1 = reinterpret_cast<half *>(&(R_S[0][j][0]));
+                float4 t_reg_S_0_1;
+                t_reg_S_0_1.x = __expf(__fmaf_rn(__half2float(t_hptr_S_0_1[0]), scale, -block_row_max_new_0));
+                t_reg_S_0_1.y = __expf(__fmaf_rn(__half2float(t_hptr_S_0_1[1]), scale, -block_row_max_new_0));
+                t_reg_S_0_1.z = __expf(__fmaf_rn(__half2float(t_hptr_S_0_1[2]), scale, -block_row_max_new_1));
+                t_reg_S_0_1.w = __expf(__fmaf_rn(__half2float(t_hptr_S_0_1[3]), scale, -block_row_max_new_1));
+
+                lane_row_sum_new[0][0] += (t_reg_S_0_1.x + t_reg_S_0_1.y);
+                lane_row_sum_new[0][1] += (t_reg_S_0_1.z + t_reg_S_0_1.w);
+
+                t_hptr_S_0_1[0] = __float2half_rn(t_reg_S_0_1.x);
+                t_hptr_S_0_1[1] = __float2half_rn(t_reg_S_0_1.y);
+                t_hptr_S_0_1[2] = __float2half_rn(t_reg_S_0_1.z);
+                t_hptr_S_0_1[3] = __float2half_rn(t_reg_S_0_1.w);
+            }
+            lane_row_sum_new[0][0] = warp_reduce_sum<float, 4>(lane_row_sum_new[0][0]);
+            lane_row_sum_new[0][1] = warp_reduce_sum<float, 4>(lane_row_sum_new[0][1]);
+        }
+
+        if constexpr(kStage > 1) {
+            CP_ASYNC_WAIT_GROUP(kStage - 2);
+            __syncthreads();
+        }
+        fill_3D_regs<uint32_t, kWarpTileSeqLenP, kWarpTileHeadDimV, 2>(R_O, 0);
+    #pragma unroll
+        for (int tile_V_Bc = 0; tile_V_Bc < (Bc / kMmaAtomK); ++tile_V_Bc) {
+            int smem_sel = (tile_V_Bc) % kStage;
+            int smem_sel_next = (tile_V_Bc + (kStage - 1)) % kStage;
+
+            if constexpr(kStage > 1) {
+                if ((tile_V_Bc + 1) < (Bc / kMmaAtomK)) {
+                    int load_gmem_V_Bc = ((tile_K_seqlen * Bc) + (tile_V_Bc + 1) * kMmaAtomK + load_smem_V_Bc);
+                    int load_gmem_V_d = load_smem_V_d;
+                    int load_gmem_V_addr = V_gmem_offset + load_gmem_V_Bc * kHeadDim + load_gmem_V_d;
+                    uint32_t load_smem_V_ptr = (smem_V_base_ptr + (smem_sel_next * V_tile_size + 
+                                        load_smem_V_Bc * (kHeadDim + kPadV) + load_smem_V_d) * sizeof(half));
+                    if constexpr(kIsVCanLoadIn128b) {
+                    #pragma unroll
+                        for (int i = 0; i < (kHeadDim / (kNumThreads / kMmaAtomK)); i += 8) {
+                            CP_ASYNC_CG(load_smem_V_ptr + i * 2, &V[load_gmem_V_addr + i], 16);
+                        }
+                    } else {
+                    #pragma unroll
+                        for (int i = 0; i < (kHeadDim / (kNumThreads / kMmaAtomK)); i += 4) {
+                            CP_ASYNC_CA(load_smem_V_ptr + i * 2, &V[load_gmem_V_addr + i], 8);
+                        }
+                    }
+                    CP_ASYNC_COMMIT_GROUP();
+                }
+            } else {
+                int load_gmem_V_Bc = ((tile_K_seqlen * Bc) + (tile_V_Bc * kMmaAtomK) +
+                              load_smem_V_Bc); // 0~15
+                int load_gmem_V_d = load_smem_V_d;
+                int load_gmem_V_addr =
+                    (V_gmem_offset + load_gmem_V_Bc * kHeadDim + load_gmem_V_d);
+                uint32_t load_smem_V_ptr =
+                    (smem_V_base_ptr +
+                    (smem_sel * V_tile_size + load_smem_V_Bc * (kHeadDim + kPadV) +
+                    load_smem_V_d) *
+                        sizeof(half));
+                if constexpr(kIsVCanLoadIn128b) {
+                #pragma unroll
+                    for (int i = 0; i < (kHeadDim / (kNumThreads / kMmaAtomK)); i += 8) {
+                        CP_ASYNC_CG(load_smem_V_ptr + i * 2, &V[load_gmem_V_addr + i], 16);
+                    }
+                } else {
+                #pragma unroll
+                    for (int i = 0; i < (kHeadDim / (kNumThreads / kMmaAtomK)); i += 4) {
+                        CP_ASYNC_CA(load_smem_V_ptr + i * 2, &V[load_gmem_V_addr + i], 8);
+                    }
+                }
+                CP_ASYNC_COMMIT_GROUP();
+                CP_ASYNC_WAIT_GROUP(0);
+                __syncthreads();
+            }
+            // V s2r
+        #pragma unroll
+            for (int j = 0; j < kWarpTileHeadDimV; j++) {
+                int warp_smem_V_d = warp_KV * (kMmaAtomN * kWarpTileHeadDimV) + j * kMmaAtomN;
+                int lane_smem_V_Bc = lane_id % 16;
+                int lane_smem_V_d = warp_smem_V_d;
+                uint32_t lane_smem_V_ptr = (smem_V_base_ptr + (smem_sel * V_tile_size + lane_smem_V_Bc * (kHeadDim + kPadV) + lane_smem_V_d) * sizeof(half));
+                LDMATRIX_X2(R_V[j][0], R_V[j][1], lane_smem_V_ptr);
+            }
+            if constexpr(kStage < 2) {
+                __syncthreads();
+            }
+
+            int w = tile_V_Bc * 2;
+            static_assert(kWarpTileSeqLenP == 1);
+            {
+            #pragma unroll
+                for (int j = 0; j < kWarpTileHeadDimV; j++) {
+                    HMMA16816(R_O[0][j][0], R_O[0][j][1], R_S[0][w][0], R_S[0][w][1],
+                                R_S[0][w + 1][0], R_S[0][w + 1][1], R_V[j][0], R_V[j][1],
+                                R_O[0][j][0], R_O[0][j][1]);
+                }
+            }
+            if constexpr(kStage > 1) {
+                CP_ASYNC_WAIT_GROUP(kStage - 2);
+                __syncthreads();
+            }
+        }
+        __syncthreads();
+
+        // rescale O
     }
 }
