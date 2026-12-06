@@ -385,5 +385,240 @@ __global__ void __launch_bounds__(WARP_SIZE * kMmaTileSeqLenQ * kMmaTileSeqLenK)
         __syncthreads();
 
         // rescale O
+        static_assert(kWarpTileSeqLenP == 1);
+        {
+            float block_row_max_new_0 = lane_row_max_new[0][0];
+            float block_row_max_new_1 = lane_row_max_new[0][1];
+            float block_row_sum_new_0 = lane_row_sum_new[0][0];
+            float block_row_sum_new_1 = lane_row_sum_new[0][1];
+
+            float block_row_max_old_0 = lane_block_row_max_old[0][0];
+            float block_row_max_old_1 = lane_block_row_max_old[0][1];
+
+            block_row_max_new_0 = max(block_row_max_old_0, block_row_max_new_0);
+            block_row_max_new_1 = max(block_row_max_old_1, block_row_max_new_1);
+
+            block_row_max_old_0 = (tile_K_seqlen > 0 ? block_row_max_old_0 : block_row_max_new_0);
+            block_row_max_old_1 = (tile_K_seqlen > 0 ? block_row_max_old_1 : block_row_max_new_1);
+
+            float rescale_o_factor_0 = __expf(block_row_max_old_0 - block_row_max_new_0);
+            float rescale_o_factor_1 = __expf(block_row_max_old_1 - block_row_max_new_1);
+
+        #pragma unroll
+            for (int j = 0; j < kWarpTileHeadDimV; j++) {
+                half *t_hptr_O_0_1 = reinterpret_cast<half *>(&(R_D[0][j][0]));
+                if constexpr(kOStorageAccFloat32) {
+                    float *t_fptr_D_0_1 = reinterpret_cast<float *>(&(R_D[0][j][0]));
+                    t_fptr_D_0_1[0] = __fmaf_rn(rescale_o_factor_0, t_fptr_D_0_1[0], __half2float(t_hptr_O_0_1[0]));
+                    t_fptr_D_0_1[1] = __fmaf_rn(rescale_o_factor_0, t_fptr_D_0_1[1], __half2float(t_hptr_O_0_1[1]));
+                    t_fptr_D_0_1[2] = __fmaf_rn(rescale_o_factor_1, t_fptr_D_0_1[2], __half2float(t_hptr_O_0_1[2]));
+                    t_fptr_D_0_1[3] = __fmaf_rn(rescale_o_factor_1, t_fptr_D_0_1[3], __half2float(t_hptr_O_0_1[3]));
+                } else {
+                    half *t_hptr_D_0_1 = reinterpret_cast<half *>(&(R_D[0][j][0]));
+                    t_hptr_D_0_1[0] = __float2half_rn(__fmaf_rn(rescale_o_factor_0, __half2float(t_hptr_O_0_1[0]), __half2float(t_hptr_D_0_1[0])));
+                    t_hptr_D_0_1[1] = __float2half_rn(__fmaf_rn(rescale_o_factor_0, __half2float(t_hptr_O_0_1[1]), __half2float(t_hptr_D_0_1[1])));
+                    t_hptr_D_0_1[2] = __float2half_rn(__fmaf_rn(rescale_o_factor_1, __half2float(t_hptr_O_0_1[2]), __half2float(t_hptr_D_0_1[2])));
+                    t_hptr_D_0_1[3] = __float2half_rn(__fmaf_rn(rescale_o_factor_1, __half2float(t_hptr_O_0_1[3]), __half2float(t_hptr_D_0_1[3])));
+                }
+            }
+            float block_row_sum_old_0 = lane_block_row_sum_old[0][0];
+            float block_row_sum_old_1 = lane_block_row_sum_old[0][1];
+
+            lane_block_row_sum_old[0][0] = (__fmaf_rn(rescale_o_factor_0, block_row_sum_old_0, block_row_sum_new_0));
+            lane_block_row_sum_old[0][1] = (__fmaf_rn(rescale_o_factor_1, block_row_sum_old_1, block_row_sum_new_1));
+
+            lane_block_row_max_old[0][0] = block_row_max_new_0;
+            lane_block_row_max_old[0][1] = block_row_max_new_1;
+        }
+    }
+    __syncthreads();
+
+    static_assert(kWarpTileSeqLenP == 1);
+    {
+        float rescale_factor_0 = __frcp_rn(lane_block_row_sum_old[0][0]);
+        float rescale_factor_1 = __frcp_rn(lane_block_row_sum_old[0][1]);
+    #pragma unroll
+        for (int j = 0; j < kWarpTileHeadDimV; ++j) { // 8, 16, 32, ...
+        if constexpr (kOStorageAccFloat32) {
+            float *t_fptr_D_0_1 = reinterpret_cast<float *>(&(R_D[0][j][0]));
+            half *t_hptr_D_0_1 = reinterpret_cast<half *>(&(R_D[0][j][0]));
+            t_hptr_D_0_1[0] = __float2half_rn(rescale_factor_0 * t_fptr_D_0_1[0]);
+            t_hptr_D_0_1[1] = __float2half_rn(rescale_factor_0 * t_fptr_D_0_1[1]);
+            t_hptr_D_0_1[2] = __float2half_rn(rescale_factor_1 * t_fptr_D_0_1[2]);
+            t_hptr_D_0_1[3] = __float2half_rn(rescale_factor_1 * t_fptr_D_0_1[3]);
+        } else {
+            half *t_hptr_D_0_1 = reinterpret_cast<half *>(&(R_D[0][j][0]));
+            t_hptr_D_0_1[0] =
+                __float2half_rn(rescale_factor_0 * __half2float(t_hptr_D_0_1[0]));
+            t_hptr_D_0_1[1] =
+                __float2half_rn(rescale_factor_0 * __half2float(t_hptr_D_0_1[1]));
+            t_hptr_D_0_1[2] =
+                __float2half_rn(rescale_factor_1 * __half2float(t_hptr_D_0_1[2]));
+            t_hptr_D_0_1[3] =
+                __float2half_rn(rescale_factor_1 * __half2float(t_hptr_D_0_1[3]));
+            }
+        }
+    }
+
+    // Store O(D)
+    static_assert(kWarpTileSeqLenP == 1);
+    {
+    #pragma unroll
+        for (int j = 0; j < kWarpTileHeadDimV; ++j) { // 8
+        uint32_t *t_uptr_Z_0 = reinterpret_cast<uint32_t *>(&(R_Q[0][0]));
+        uint32_t *t_uptr_Z_1 = reinterpret_cast<uint32_t *>(&(R_K[0][0]));
+        t_uptr_Z_0[0] = R_D[0][j][0];
+        t_uptr_Z_1[0] = R_D[0][j][1];
+        t_uptr_Z_0[1] = __shfl_sync((0xffffffff), R_D[0][j][0], lane_id + 1, 4);
+        t_uptr_Z_0[2] = __shfl_sync((0xffffffff), R_D[0][j][0], lane_id + 2, 4);
+        t_uptr_Z_0[3] = __shfl_sync((0xffffffff), R_D[0][j][0], lane_id + 3, 4);
+        t_uptr_Z_1[1] = __shfl_sync((0xffffffff), R_D[0][j][1], lane_id + 1, 4);
+        t_uptr_Z_1[2] = __shfl_sync((0xffffffff), R_D[0][j][1], lane_id + 2, 4);
+        t_uptr_Z_1[3] = __shfl_sync((0xffffffff), R_D[0][j][1], lane_id + 3, 4);
+
+        if (lane_id % 4 == 0) {
+            int store_warp_regs_O_Br =
+                warp_QP * (kMmaAtomM * kWarpTileSeqLenP) + 0 * kMmaAtomM;
+            int store_lane_gmem_O_Br =
+                O_tile_id * Br + store_warp_regs_O_Br + lane_id / 4; // 0~7
+            int store_warp_regs_O_d =
+                warp_KV * (kMmaAtomN * kWarpTileHeadDimV) + j * kMmaAtomN;
+            int store_lane_gmem_O_d = store_warp_regs_O_d; // (0~3)*16+(0/8)
+            int store_gmem_O_addr_0 =
+                (O_gmem_offset + (store_lane_gmem_O_Br + 0) * kHeadDim +
+                store_lane_gmem_O_d);
+            int store_gmem_O_addr_1 =
+                (O_gmem_offset + (store_lane_gmem_O_Br + 8) * kHeadDim +
+                store_lane_gmem_O_d);
+            LDST128BITS(O[store_gmem_O_addr_0]) = LDST128BITS(t_uptr_Z_0[0]);
+            LDST128BITS(O[store_gmem_O_addr_1]) = LDST128BITS(t_uptr_Z_1[0]);
+            }
+        }
+    }
+}
+template <const int kHeadDim, const int kStage>
+void launch_flash_attn_mma_stages_split_q_tiling_qk(torch::Tensor Q,
+                                                    torch::Tensor K,
+                                                    torch::Tensor V,
+                                                    torch::Tensor O) {
+    constexpr int kMmaAtomM = 16;
+    constexpr int kMmaAtomN = 8;
+    constexpr int kMmaAtomK = 16;
+    constexpr int kMmaTileSeqLenQ = (kHeadDim < 128) ? 4 : 8;
+    constexpr int kMmaTileSeqLenK = 1;
+    constexpr int kMmaTileSeqLenP = (kHeadDim < 128) ? 4 : 8;
+    constexpr int kMmaTileHeadDimV = 1;
+    constexpr int kWarpTileSeqLenQ = 1;
+    constexpr int kWarpTileSeqLenK = (kHeadDim < 128) ? 8 : 16;
+    constexpr int kWarpTileSeqLenP = 1;
+    constexpr int kWarpTileHeadDimV =
+        (kHeadDim / (kMmaAtomN * kMmaTileHeadDimV)); // (d=64)8,(d=128)16,32,....
+    constexpr int Br =
+        kMmaAtomM * kMmaTileSeqLenQ * kWarpTileSeqLenQ; // 16*4*1=64
+    constexpr int Bc =
+        kMmaAtomN * kMmaTileSeqLenK * kWarpTileSeqLenK; //  8*1*8=64
+    constexpr int kNumThreads =
+        WARP_SIZE * kMmaTileSeqLenQ * kMmaTileSeqLenK; // 32*4*1=128, num threads
+    constexpr int kPadQ = 8;
+    constexpr int kPadK = 8;
+    constexpr int kPadV = 8; // 0.25~0.5M
+    constexpr int kOStorageAccFloat32 = (kHeadDim < 256) ? 1 : 0;
+    constexpr int QK_smem_size = (kStage * (Br * (kMmaAtomK + kPadQ)) +
+                                    kStage * (Bc * (kMmaAtomK + kPadK)));
+    constexpr int V_smem_size = (kStage * (kMmaAtomK * (kHeadDim + kPadV)));
+    const int smem_max_size = max(QK_smem_size, V_smem_size) * sizeof(half);
+
+    const int QKV_batch = Q.size(0);
+    const int QKV_head = Q.size(1);
+    const int QKV_seqlen = Q.size(2);      // QKV_seqlen
+    assert(QKV_seqlen % max(Br, Bc) == 0); // multiple of max(Br, Bc)
+
+    dim3 grid(div_ceil(QKV_seqlen, Br), QKV_batch * QKV_head);
+    dim3 block(kNumThreads); // 4/8 warps per block
+
+    cudaFuncSetAttribute(
+        flash_attn_mma_stages_split_q_tiling_qk_kernel<
+            kHeadDim, kMmaAtomM, kMmaAtomN, kMmaAtomK, kMmaTileSeqLenQ,
+            kMmaTileSeqLenK, kMmaTileSeqLenP, kMmaTileHeadDimV, kWarpTileSeqLenQ,
+            kWarpTileSeqLenK, kWarpTileSeqLenP, kWarpTileHeadDimV,
+            kOStorageAccFloat32, kStage, kPadQ, kPadK, kPadV>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        98304);
+
+    flash_attn_mma_stages_split_q_tiling_qk_kernel<
+        kHeadDim, kMmaAtomM, kMmaAtomN, kMmaAtomK, kMmaTileSeqLenQ,
+        kMmaTileSeqLenK, kMmaTileSeqLenP, kMmaTileHeadDimV, kWarpTileSeqLenQ,
+        kWarpTileSeqLenK, kWarpTileSeqLenP, kWarpTileHeadDimV,
+        kOStorageAccFloat32, kStage, kPadQ, kPadK, kPadV>
+        <<<grid, block, smem_max_size>>>(reinterpret_cast<half *>(Q.data_ptr()),
+                                        reinterpret_cast<half *>(K.data_ptr()),
+                                        reinterpret_cast<half *>(V.data_ptr()),
+                                        reinterpret_cast<half *>(O.data_ptr()),
+                                        QKV_seqlen, QKV_head);
+}
+
+void flash_attn_mma_stages_split_q_tiling_qk(torch::Tensor Q, torch::Tensor K,
+                                             torch::Tensor V, torch::Tensor O,
+                                             int stages) {
+    CHECK_TORCH_TENSOR_DTYPE(Q, torch::kHalf) // Q [B,H,N,D]
+    CHECK_TORCH_TENSOR_DTYPE(K, torch::kHalf) // K [B,H,N,D]
+    CHECK_TORCH_TENSOR_DTYPE(V, torch::kHalf) // V [B,H,N,D]
+    CHECK_TORCH_TENSOR_DTYPE(O, torch::kHalf) // O [B,H,N,D]
+    const int d = Q.size(3);                  // B, H, N, d
+
+    if (stages > 1) {
+        switch (d) {
+        case 32:
+        launch_flash_attn_mma_stages_split_q_tiling_qk<32, 2>(Q, K, V, O);
+        break;
+        case 64:
+        launch_flash_attn_mma_stages_split_q_tiling_qk<64, 2>(Q, K, V, O);
+        break;
+        case 96:
+        launch_flash_attn_mma_stages_split_q_tiling_qk<96, 2>(Q, K, V, O);
+        break;
+        case 128:
+        launch_flash_attn_mma_stages_split_q_tiling_qk<128, 2>(Q, K, V, O);
+        break;
+        case 256:
+        launch_flash_attn_mma_stages_split_q_tiling_qk<256, 2>(Q, K, V, O);
+        break;
+        case 512:
+        launch_flash_attn_mma_stages_split_q_tiling_qk<512, 2>(Q, K, V, O);
+        break;
+        case 1024:
+        launch_flash_attn_mma_stages_split_q_tiling_qk<1024, 2>(Q, K, V, O);
+        break;
+        default:
+        throw std::runtime_error("headdim not support!");
+        break;
+        }
+    } else {
+        switch (d) {
+        case 32:
+        launch_flash_attn_mma_stages_split_q_tiling_qk<32, 1>(Q, K, V, O);
+        break;
+        case 64:
+        launch_flash_attn_mma_stages_split_q_tiling_qk<64, 1>(Q, K, V, O);
+        break;
+        case 96:
+        launch_flash_attn_mma_stages_split_q_tiling_qk<96, 1>(Q, K, V, O);
+        break;
+        case 128:
+        launch_flash_attn_mma_stages_split_q_tiling_qk<128, 1>(Q, K, V, O);
+        break;
+        case 256:
+        launch_flash_attn_mma_stages_split_q_tiling_qk<256, 1>(Q, K, V, O);
+        break;
+        case 512:
+        launch_flash_attn_mma_stages_split_q_tiling_qk<512, 1>(Q, K, V, O);
+        break;
+        case 1024:
+        launch_flash_attn_mma_stages_split_q_tiling_qk<1024, 1>(Q, K, V, O);
+        break;
+        default:
+        throw std::runtime_error("headdim not support!");
+        break;
+        }
     }
 }
